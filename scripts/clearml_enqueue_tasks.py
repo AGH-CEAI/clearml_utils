@@ -110,6 +110,7 @@ def main():
         f"\n> Project path: {base_task.get_project_name()}"
         f"\n> Batch size: \t{args.tasks_num}"
         f"\n> Queue name: \t{args.queue_name}"
+        f"\n> Task names: \t{args.task_name or base_task.name}_<n>"
         f"\n> Tags: \t{args.tags}"
         f"\n> Extra params: {parameters}"
         f"\n> Seeds: \t{seeds}\n"
@@ -128,6 +129,7 @@ def main():
         seed_section=args.seed_section,
         seed_key=args.seed_key,
         seed_start=args.seed_start,
+        task_name=args.task_name,
     )
     log.info(f"{args.tasks_num} tasks enqeued to {args.queue_name} queue.")
 
@@ -144,6 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--queue-name", help="The name of the ClearML queue to enqueue the tasks to."
     )
     p.add_argument("--tags", nargs="*", help="Optional tags to add to each task.")
+    p.add_argument(
+        "--task-name",
+        default=None,
+        help="The tasks' name, numbered `<name>_<n>` (default: the base task's name).",
+    )
     p.add_argument(
         "--parameters", help="Optional parameter overrides as a JSON string."
     )
@@ -195,6 +202,7 @@ def enqueue_tasks(
     seed_section: str = "rl",
     seed_key: str = "seed",
     seed_start: int = 0,
+    task_name: str | None = None,
 ) -> None:
     """
     Enqueue a batch of tasks to a given ClearML queue.
@@ -211,6 +219,7 @@ def enqueue_tasks(
         seed_config (str, optional): The base task's `seed_section` configuration text; if given,
             the task `i` gets the seed `seed_start + i` in its `seed_key` line (and in `Args/seed`,
             if the base task has it). Defaults to None (the base task's seed).
+        task_name (str, optional): The tasks' name before the `_<n>` (default: the base task's).
     """
     log = logging.getLogger(f"{__name__}")
 
@@ -220,14 +229,13 @@ def enqueue_tasks(
 
     TEMPLATE_PREFIX = "TEMPLATE_"
 
-    base_name = base_task.name
-    base_name = base_name.removeprefix(TEMPLATE_PREFIX)
+    base_name = (task_name or base_task.name).removeprefix(TEMPLATE_PREFIX)
 
     has_seed_arg = SEED_ARG in base_task.get_parameters()
 
     for cnt in tqdm(range(tasks_num), desc="Scheduling", unit="task"):
         # numbered from the first seed, so the runs added later with `--seed-start` get new names
-        task_name = f"{base_name}_{seed_start + cnt}"
+        name = f"{base_name}_{seed_start + cnt}"
         task_parameters = dict(parameters)
         configuration = None
         if seed_config is not None:
@@ -243,7 +251,7 @@ def enqueue_tasks(
             parameter_override=task_parameters,
             configuration_overrides=configuration,
             task_overrides={
-                "name": task_name,
+                "name": name,
                 "tags": list(set(tags)),
             },
         )
@@ -253,7 +261,7 @@ def enqueue_tasks(
                 raise RuntimeError(
                     f"{job.task_id()}: the `{seed_section}` configuration wasn't stored."
                 )
-            log.info(f"{task_name} {job.task_id()}: {seed_section}.{seed_key} = {seed}")
+            log.info(f"{name} {job.task_id()}: {seed_section}.{seed_key} = {seed}")
         job.launch(queue_name=queue_name)
 
 
