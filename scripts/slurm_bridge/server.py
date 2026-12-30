@@ -46,10 +46,12 @@ class ClearMLServer:
         """Credentials from the usual places: the environment or clearml.conf."""
         from clearml.backend_api import Session
         from clearml.backend_api.session.defs import ENV_ACCESS_KEY, ENV_SECRET_KEY
-        from clearml.config import config
+        from clearml.config import config_obj
 
-        key = ENV_ACCESS_KEY.get() or config.get("api.credentials.access_key", None)
-        secret = ENV_SECRET_KEY.get() or config.get("api.credentials.secret_key", None)
+        key = ENV_ACCESS_KEY.get() or config_obj.get("api.credentials.access_key", None)
+        secret = ENV_SECRET_KEY.get() or config_obj.get(
+            "api.credentials.secret_key", None
+        )
         if not key or not secret:
             raise RuntimeError("no ClearML credentials (clearml.conf or environment)")
         return cls(

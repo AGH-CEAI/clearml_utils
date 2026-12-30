@@ -26,4 +26,4 @@ jobs:
         run: uv python install
 
       - name: Run tests
-        run: uv run --no-project --with pytest --with pyyaml --with requests pytest tests
+        run: uv run --no-project --with pytest --with pyyaml --with requests --with clearml pytest tests

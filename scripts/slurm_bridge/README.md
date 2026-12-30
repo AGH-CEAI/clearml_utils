@@ -80,7 +80,7 @@ the `public_repos` are downloaded by the nodes from the internet. Every layer is
 ## Tests
 
 ```bash
-uv run --no-project --with pytest --with pyyaml --with requests pytest tests
+uv run --no-project --with pytest --with pyyaml --with requests --with clearml pytest tests
 ```
 
 With `CLEARML_BRIDGE_TEST_API` and `CLEARML_BRIDGE_TEST_FILES` the scenarios also run against a real server. They create
