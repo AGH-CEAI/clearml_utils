@@ -46,7 +46,9 @@ class Profile:
     grace_s: int = 25  # below SLURM's KillWait
     poll_s: int = 15
     relay: bool = False  # the nodes do not see ``buffer``: move files with srun
-    push_budget_s: int = 90  # relay: how long one tick may send files to one node
+    push_budget_s: int = (
+        90  # relay: how long one tick may send files, to all nodes together
+    )
     linger_s: int = (
         900  # relay: how long a finished job waits for its data to be collected
     )

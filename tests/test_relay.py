@@ -117,3 +117,24 @@ def test_abort_keeps_the_last_checkpoint(relay_env):
     env.backend.stop(task, "Stopped by somebody")
     env.tick_until(lambda: env.active() == [])
     assert len(env.backend.task(task)["models"]["output"]) == 1
+
+
+def test_nodes_share_the_time_for_sending(relay_env, monkeypatch):
+    env = relay_env
+    monkeypatch.setenv("STUB_SLOW_SEND", "1")
+    env.profile.push_budget_s = 6
+    relay, needs = Relay(env.profile, env.host), {}
+    (env.tmp / "jobs").mkdir(exist_ok=True)
+    source = env.tmp / "layer"
+    source.write_bytes(b"123456789")
+    for name in ("a", "b"):
+        run = env.tmp / "cache/bridge/runs" / name
+        (run / "attempt_1").mkdir(parents=True)
+        (run / "runner.py").write_bytes(Path(runner.__file__).read_bytes())
+        needs[name] = {"source": str(source), "part": str(run / "x.part"), "size": 9}
+        (run / "needs.json").write_text(json.dumps({"needs": [needs[name]]}))
+        (env.tmp / f"mirror_{name}").mkdir()
+    start = time.monotonic()
+    for name in ("a", "b"):
+        relay.exchange(name, 1, str(env.tmp / f"mirror_{name}"), job="1")
+    assert 5 < time.monotonic() - start < 11

@@ -81,7 +81,7 @@ def serve(needs, deadline):
             try: p.wait(left)
             except subprocess.TimeoutExpired:
                 p.terminate(); p.wait()
-deadline = time.monotonic() + a["budget"]
+sending = 0
 header = collect()
 while header["more"]: header = collect()
 # After the end of the job there will be nothing more, even if the runner was killed before writing exit.json.
@@ -89,8 +89,10 @@ header["finished"] = header["finished"] or not a["alive"]
 if header["finished"]:
     call('touch "$d/collected"' if a["alive"] else 'rm -rf "$d"', stdin=subprocess.DEVNULL, timeout=60)
 elif header["needs"]:
-    serve(header["needs"], deadline)
-print(json.dumps({"finished": header["finished"], "needs": len(header["needs"])}))
+    begin = time.monotonic()
+    serve(header["needs"], begin + a["budget"])
+    sending = time.monotonic() - begin
+print(json.dumps({"finished": header["finished"], "sending": sending}))
 """
 
 LIMIT = 64 << 20  # bytes per srun call; a larger single file is still sent whole
@@ -99,6 +101,12 @@ LIMIT = 64 << 20  # bytes per srun call; a larger single file is still sent whol
 class Relay:
     def __init__(self, profile: Profile, host: Host) -> None:
         self._profile, self._host = profile, host
+        self._budget = 0.0
+        self.new_tick()
+
+    def new_tick(self) -> None:
+        """All nodes share the link of the head and one tick: the first one is served first, the others wait."""
+        self._budget = float(self._profile.push_budget_s)
 
     @staticmethod
     def job_script(name: str, spec: dict, attempt: int) -> str:
@@ -143,9 +151,11 @@ exec python3 -u "$d/runner.py" "$d" {attempt}
             "mirror": mirror,
             "limit": LIMIT,
             "timeout": 600,
-            "budget": self._profile.push_budget_s,
+            "budget": self._budget,
         }
         out = self._host.output(
             ["python3", "-c", HEAD_SCRIPT, json.dumps(args)], timeout=1800
         )
-        return json.loads(out.splitlines()[-1])["finished"]
+        result = json.loads(out.splitlines()[-1])
+        self._budget -= result["sending"]
+        return result["finished"]

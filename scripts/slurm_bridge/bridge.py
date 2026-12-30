@@ -156,6 +156,8 @@ class Bridge:
             if not acquired:
                 log.info("another tick is running")
                 return False
+            if self.relay:
+                self.relay.new_tick()
             active = self._follow_runs()
             self._claim_tasks(active)
         return True
@@ -184,7 +186,9 @@ class Bridge:
         jobs = self.slurm.jobs(
             [r["state"]["job"] for r in runs.values() if r["state"]["job"]]
         )
-        for task_id, run in runs.items():
+        for task_id, run in sorted(
+            runs.items(), key=lambda r: r[1]["state"].get("submitted_at") or 0
+        ):
             self.lock.check()
             try:
                 job = jobs.get(run["state"]["job"])
