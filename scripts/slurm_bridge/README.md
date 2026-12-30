@@ -83,7 +83,8 @@ the nodes. The differences from a real shared disk:
   time limit) a small job on the same node collects it, for up to `collect_grace_s`;
 - if a computer is switched off, the data written since the last tick stays on its disk, and the task restarts from the last
   checkpoint that was copied;
-- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, measured: 18 minutes for 2.2 GB, with the node reserved).
+- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, shared by all nodes; measured:
+  18 minutes for 2.2 GB, with the node reserved, and the nodes are served one after another).
 
 ## Images
 

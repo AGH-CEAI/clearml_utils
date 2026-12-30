@@ -8,11 +8,11 @@ buffer: /research/users/macale/slurm_bridge
 relay: true
 collect_options: [--partition=classroom]
 
-# Raise to 12 and drop --nodelist after the conformance test.
-max_jobs: 1
+# One job per node; jobs over the free nodes wait in SLURM. All nodes share one 3 MB/s link for the private layers, so
+# the first run of a new image on N nodes reserves the last of them for about N * 18 minutes before it starts.
+max_jobs: 12
 sbatch:
   - --partition=classroom
-  - --nodelist=cody
   - --gres=gpu:rtx4060:1
   - --cpus-per-task=12
   - --mem=28G
