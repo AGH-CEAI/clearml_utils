@@ -3,7 +3,7 @@
 while [[ "$1" == --* ]]; do shift; done
 case "$1" in
   image) exit "${STUB_NO_IMAGE:-0}" ;;
-  pull) exit 1 ;;
+  pull) [[ -n "$STUB_SLOW_PULL" ]] && { touch "$STUB_DIR/pulling"; exec sleep 60; }; exit 1 ;;
   kill) kill -s "$3" "$(cat "$STUB_DIR/$4.pid")" ;;
   run)
     while [[ "$1" != localhost/bridge:* ]]; do

@@ -129,9 +129,40 @@ def test_login_stops_training(run, tmp_path):
     wait_for(
         lambda: (attempt / "console.jsonl").exists() and "ready" in console(attempt)
     )
-    (tmp_path / "sessions").write_text("5 1100 student seat0 1234 user tty2 no -\n")
+    (tmp_path / "sessions").write_text(STUDENT)
     assert proc.wait(20) == runner.EXIT_LOGIN
     assert (attempt / "checkpoints/last.pt").exists()
+
+
+STUDENT = "5 1100 student seat0 1234 user tty2 no -\n"
+
+
+@pytest.mark.parametrize("stage", ["waiting", "pull"])
+def test_login_interrupts_loading_the_image(run, tmp_path, monkeypatch, stage):
+    monkeypatch.setenv("STUB_NO_IMAGE", "1")
+    monkeypatch.setenv("STUB_SLOW_PULL", "1")
+    monkeypatch.setenv("SLURM_CACHE", str(tmp_path / "cache"))
+    layer = hashlib.sha256(b"manifest").hexdigest()
+    image = {"name": "x", "manifest": layer, "shared": str(tmp_path)}
+    image["blobs"] = [{"digest": layer, "size": 8, "public": ""}]
+    if stage == "pull":
+        (tmp_path / layer).write_bytes(b"manifest")
+    guard = {"enabled": True, "user": "student", "seat": "seat0", "interval_s": 0.2}
+    proc, attempt = run(
+        "", image=image, login_guard=guard, relay=stage == "waiting", linger_s=0
+    )
+    started = attempt.parent / "needs.json", tmp_path / "pulling"
+    wait_for(lambda: started[stage == "pull"].exists())
+    (tmp_path / "sessions").write_text(STUDENT)
+    assert proc.wait(10) == runner.EXIT_LOGIN
+    assert json.loads((attempt / "exit.json").read_text())["reason"] == "login"
+
+
+def test_download_stops_on_request(tmp_path, blob, monkeypatch):
+    data, info = blob
+    monkeypatch.setattr(runner, "open_public_blob", lambda *_: io.BytesIO(data))
+    with pytest.raises(runner.Stopped):
+        runner.fetch_blob(info, tmp_path, tmp_path / "shared", lambda: 85)
 
 
 def test_training_that_ignores_sigterm_is_killed(run):

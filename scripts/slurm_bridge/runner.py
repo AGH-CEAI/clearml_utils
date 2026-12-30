@@ -164,6 +164,10 @@ def open_public_blob(repository: str, digest: str, offset: int):
     return response
 
 
+class Stopped(Exception):
+    """The run was asked to stop while it was still preparing."""
+
+
 def wait_for_file(need: dict, needs_file: Path, stopped) -> None:
     """Relay mode: asks the bridge for a file and waits until all of it has arrived."""
     part, target = Path(need["part"]), Path(need["target"])
@@ -172,7 +176,7 @@ def wait_for_file(need: dict, needs_file: Path, stopped) -> None:
     size, changed = -1, time.monotonic()
     while size < need["size"]:
         if stopped():
-            raise OSError("stopped while waiting for a file")
+            raise Stopped(f"waiting for {target.name}")
         now = part.stat().st_size if part.exists() else 0
         if now != size:
             size, changed = now, time.monotonic()
@@ -312,7 +316,7 @@ def export(run_dir: Path) -> None:
     out.write(json.dumps({"crc": crc}).encode() + b"\n")
 
 
-def fetch_blob(blob: dict, cache: Path, shared: Path) -> None:
+def fetch_blob(blob: dict, cache: Path, shared: Path, stopped=lambda: 0) -> None:
     """Puts one image layer into the node's cache: from the shared disk or from a public registry."""
     digest, size, target = blob["digest"], blob["size"], cache / blob["digest"]
     if target.exists():  # complete and verified, see os.replace below
@@ -334,6 +338,8 @@ def fetch_blob(blob: dict, cache: Path, shared: Path) -> None:
                     source = open_public_blob(blob["public"], digest, done)
                 with source:
                     while chunk := source.read(1 << 20):
+                        if stopped():
+                            raise Stopped(f"downloading layer {digest[:12]}")
                         checksum.update(chunk)
                         f.write(chunk)
                         done += len(chunk)
@@ -408,6 +414,8 @@ class Runner:
         signal.signal(
             signal.SIGUSR1, lambda *_: self.request_stop(EXIT_TIME_LIMIT, "time_limit")
         )
+        # From the very beginning: loading an image can take many minutes.
+        threading.Thread(target=self.watch_logins, daemon=True).start()
         container_rc = None
         code = 1
         try:
@@ -464,6 +472,13 @@ class Runner:
             str(p.relative_to(self.dir)): p.stat().st_size for p in files if p.is_file()
         }
 
+    def watch_logins(self) -> None:
+        guard = self.spec.get("login_guard") or {}
+        while guard.get("enabled") and not self.stop_code:
+            if local_user_logged_in(guard["user"], guard["seat"]):
+                self.request_stop(EXIT_LOGIN, "login")
+            time.sleep(guard.get("interval_s", 15))
+
     def request_stop(self, code: int, reason: str) -> None:
         if not self.stop_code:
             self.stop_code, self.stop_reason = code, reason
@@ -509,9 +524,14 @@ class Runner:
                             blob["digest"],
                         )
                     else:
-                        fetch_blob(blob, blobs, Path(image["shared"]))
-            except (OSError, ValueError) as ex:
-                log(f"cannot fetch the image: {ex}")
+                        fetch_blob(
+                            blob,
+                            blobs,
+                            Path(image["shared"]),
+                            lambda: self.stop_code,
+                        )
+            except (OSError, ValueError, Stopped) as ex:
+                log(f"cannot fetch the image: {ex!r}")
                 return False
             log(f"image layers ready, {time.monotonic() - start:.0f} s")
             write_json(cache / "oci-layout", {"imageLayoutVersion": "1.0.0"})
@@ -523,12 +543,7 @@ class Runner:
             write_json(
                 cache / "index.json", {"schemaVersion": 2, "manifests": [manifest]}
             )
-            pulled = subprocess.run(
-                [*self.podman, "pull", "-q", f"oci:{cache}"],
-                stdout=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
+            pulled = self.run_stoppable([*self.podman, "pull", "-q", f"oci:{cache}"])
             log(
                 f"podman pull: exit code {pulled.returncode}, {time.monotonic() - start:.0f} s"
             )
@@ -544,6 +559,16 @@ class Runner:
                     (blobs / blob["digest"]).unlink(missing_ok=True)
         return subprocess.run(exists, check=False).returncode == 0
 
+    def run_stoppable(self, cmd: list[str]) -> subprocess.CompletedProcess:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+            while True:
+                try:
+                    out, _ = proc.communicate(timeout=0.5)
+                    return subprocess.CompletedProcess(cmd, proc.returncode, out)
+                except subprocess.TimeoutExpired:
+                    if self.stop_code:
+                        proc.terminate()
+
     def load_checkpoint(self) -> bool:
         """Relay mode: the checkpoint to resume is on the head."""
         resume = self.spec.get("resume_checkpoint")
@@ -551,8 +576,8 @@ class Runner:
             target = self.run_dir / Path(resume).name
             try:
                 self.receive(resume, target, self.spec["resume_size"])
-            except OSError as ex:
-                log(str(ex))
+            except (OSError, Stopped) as ex:
+                log(f"cannot fetch the checkpoint: {ex!r}")
                 return False
             self.spec["resume_checkpoint"] = str(target)
         return True
@@ -609,15 +634,10 @@ class Runner:
         )
         housekeeper.start()
 
-        guard = self.spec.get("login_guard") or {}
         grace = self.spec.get("grace_s", 25)
-        next_check, deadline, killed = 0.0, None, False
+        deadline, killed = None, False
         while proc.poll() is None:
             now = time.monotonic()
-            if guard.get("enabled") and not self.stop_code and now >= next_check:
-                next_check = now + guard.get("interval_s", 15)
-                if local_user_logged_in(guard["user"], guard["seat"]):
-                    self.request_stop(EXIT_LOGIN, "login")
             if self.stop_code and deadline is None:
                 deadline = now + grace
                 log(f"stopping the container ({self.stop_reason}), grace {grace} s")
