@@ -19,6 +19,7 @@ Run tasks from a ClearML queue on a SLURM cluster whose nodes cannot reach the C
 
 import argparse
 import logging
+import signal
 import sys
 import tarfile
 import tempfile
@@ -37,6 +38,8 @@ EXIT_TRY_AGAIN = 75  # EX_TEMPFAIL: nothing is lost, the next tick continues
 
 
 def main() -> int:
+    # Unwind normally when a timer or the user stops the program, so that the lock is released.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT_TRY_AGAIN))
     args = build_parser().parse_args()
     profile = load_profile(args.profile)
     remote = profile.credentials == "on_head" and not args.here

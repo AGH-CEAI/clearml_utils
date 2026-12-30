@@ -45,6 +45,17 @@ class Profile:
     max_node_failures: int = 3
     grace_s: int = 25  # below SLURM's KillWait
     poll_s: int = 15
+    relay: bool = False  # the nodes do not see ``buffer``: move files with srun
+    push_budget_s: int = 90  # relay: how long one tick may send files to one node
+    linger_s: int = (
+        900  # relay: how long a finished job waits for its data to be collected
+    )
+    collect_grace_s: int = (
+        86400  # relay: how long to try to reach a node after its job ended
+    )
+    collect_options: list[str] = field(
+        default_factory=list
+    )  # relay: extra srun options
     lock_ttl_s: int = 600
     container_args: list[str] = field(default_factory=list)
     storage_root: str = ""

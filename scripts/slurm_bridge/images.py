@@ -18,11 +18,25 @@ from pathlib import Path
 import requests
 
 from slurm_bridge.config import Profile
-from slurm_bridge.hosts import Host
+from slurm_bridge.hosts import Host, HostError, HostUnreachable
 
 log = logging.getLogger(__name__)
 
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+
+
+# Runs on the head, which usually is close to the registry.
+HEAD_DOWNLOAD = """
+import hashlib, os, sys, urllib.request
+url, path, digest = sys.argv[1:]
+tmp, checksum = path + ".tmp", hashlib.sha256()
+with urllib.request.urlopen(url, timeout=30) as source, open(tmp, "wb") as out:
+    for chunk in iter(lambda: source.read(1 << 22), b""):
+        checksum.update(chunk)
+        out.write(chunk)
+if checksum.hexdigest() != digest: sys.exit("wrong checksum")
+os.replace(tmp, path)
+"""
 
 
 class ImageError(RuntimeError):
@@ -89,6 +103,15 @@ def _public_repo(profile: Profile, digest: str) -> str:
 
 def _copy_blob(host: Host, url: str, shared: str, blob: dict) -> None:
     log.info("copying layer %s (%.0f MB)", blob["digest"][:12], blob["size"] / 1e6)
+    target = f"{shared}/{blob['digest']}"
+    argv = ["python3", "-c", HEAD_DOWNLOAD, url, target, blob["digest"]]
+    try:
+        host.run(argv, timeout=3600)
+        return
+    except HostUnreachable:
+        raise
+    except HostError as ex:
+        log.info("the head cannot download it, sending it from here: %s", ex)
     checksum = hashlib.sha256()
     with tempfile.NamedTemporaryFile() as tmp:
         with requests.get(url, stream=True, timeout=60) as response:
@@ -99,4 +122,4 @@ def _copy_blob(host: Host, url: str, shared: str, blob: dict) -> None:
         tmp.flush()
         if checksum.hexdigest() != blob["digest"]:
             raise ImageError(f"layer {blob['digest']}: wrong checksum")
-        host.put(Path(tmp.name), f"{shared}/{blob['digest']}")
+        host.put(Path(tmp.name), target)

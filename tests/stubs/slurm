@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A one-node SLURM: sbatch, squeue, sacct and scancel are links to this file. Jobs are files in $STUB_DIR/jobs."""
+"""A one-node SLURM: sbatch, squeue, sacct, scancel and srun are links to this file. Jobs are files in $STUB_DIR/jobs."""
 
 import json
 import os
@@ -76,3 +76,13 @@ elif command == "scancel":
         )
         for pid in children.stdout.split():
             os.kill(int(pid), signal.SIGTERM)
+elif command == "srun":
+    args = sys.argv[1:]
+    while args[0].startswith("--"):
+        args.pop(0)
+    job_id = option("--jobid")
+    if job_id and (JOBS / f"{job_id}.rc").exists():
+        sys.exit(f"srun: error: Slurm job {job_id} has expired")
+    if (JOBS.parent / "node_down").exists():
+        sys.exit("srun: error: Unable to allocate resources")
+    os.execvp(args[0], args)

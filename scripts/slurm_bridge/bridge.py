@@ -34,6 +34,7 @@ from slurm_bridge import runner
 from slurm_bridge.config import Entrypoint, Profile
 from slurm_bridge.hosts import Host, HostError, HostUnreachable
 from slurm_bridge.images import ImageError, prepare_image
+from slurm_bridge.relay import Relay
 from slurm_bridge.server import (
     WATCHDOG_MESSAGE,
     ApiError,
@@ -143,6 +144,7 @@ class Bridge:
     def __init__(self, profile: Profile, host: Host, server: ClearMLServer) -> None:
         self.profile, self.host, self.server = profile, host, server
         self.slurm = Slurm(host)
+        self.relay = Relay(profile, host) if profile.relay else None
         self.active_dir = f"{profile.buffer}/active"
         self.lock = TickLock(host, f"{profile.buffer}/tick.lock", profile.lock_ttl_s)
 
@@ -185,6 +187,10 @@ class Bridge:
         for task_id, run in runs.items():
             self.lock.check()
             try:
+                job = jobs.get(run["state"]["job"])
+                if self.relay and job and job.started:
+                    self._exchange(task_id, run["state"], job)
+                    run["attempts"] = self._attempts(task_id)
                 self._follow(task_id, run, tasks.get(task_id), jobs, task_id in queued)
             except HostUnreachable:
                 raise
@@ -236,15 +242,49 @@ class Bridge:
             self._report_running(task, state, job)
         if not job.active:
             # The job may have ended after the snapshot was taken: look at the files again.
-            run = self.host.snapshot(self.profile.buffer)[task_id]
+            if self.relay:
+                self._collect_after_end(task_id, state, job)
+            run = {"state": state, "attempts": self._attempts(task_id)}
         if task and state["abort"] in ("", "stopping", "stopped"):
             self._sync(task, state, run["attempts"], job)
             if not state["abort"] and state["started"] and job.active:
                 self.server.ping(task_id)
-        if not job.active and self._files_visible(task_id, state, run["attempts"]):
+        if not job.active and self._files_visible(task_id, state, run["attempts"], job):
             self._conclude(task_id, state, job, run["attempts"])
 
-    def _files_visible(self, task_id: str, state: dict, attempts: dict) -> bool:
+    def _attempts(self, task_id: str) -> dict:
+        return self.host.snapshot(self.profile.buffer)[task_id]["attempts"]
+
+    @staticmethod
+    def _node_dir(task_id: str, state: dict) -> str:
+        return f"{task_id}.{state['id']}.{state['attempt']}"
+
+    def _exchange(self, task_id: str, state: dict, job: Job, **where: str) -> bool:
+        """Failures only delay the data: the next tick tries again."""
+        mirror = f"{self.active_dir}/{task_id}/attempt_{state['attempt']}"
+        try:
+            return self.relay.exchange(
+                self._node_dir(task_id, state),
+                state["attempt"],
+                mirror,
+                **(where or {"job": job.id}),
+            )
+        except HostUnreachable:
+            raise
+        except HostError as ex:
+            log.warning("%s: cannot reach the run on %s: %s", task_id, job.node, ex)
+            return False
+
+    def _collect_after_end(self, task_id: str, state: dict, job: Job) -> None:
+        """The job ended before its data was collected (cancelled, time limit, long pause of the ticks)."""
+        exit_file = f"{self.active_dir}/{task_id}/attempt_{state['attempt']}/exit.json"
+        if job.node and not state.get("collected") and not self.host.exists(exit_file):
+            state["collected"] = self._exchange(task_id, state, job, node=job.node)
+            self._save(task_id, state)
+
+    def _files_visible(
+        self, task_id: str, state: dict, attempts: dict, job: Job
+    ) -> bool:
         """The head may see the last writes of a node with a delay (NFS caches)."""
         if not state.get("ended_at"):
             state["ended_at"] = time.time()
@@ -252,6 +292,9 @@ class Bridge:
         waited = time.time() - state["ended_at"]
         files = attempts.get(str(state["attempt"])) or {}
         if not files.get("exit"):
+            if self.relay and job.node and job.state not in NODE_LOST:
+                collected = state.get("collected")
+                return collected or waited > self.profile.collect_grace_s
             return waited > NO_EXIT_GRACE_S
         seen = files["console"] | files["metrics"] | files["checkpoints"]
         expected = files["exit"].get("files", {})
@@ -363,6 +406,7 @@ class Bridge:
         log.info("%s: %s, submitting again", task_id, reason)
         state |= {"attempt": state["attempt"] + 1, "job": None}
         state |= {"submitted_at": 0, "ended_at": 0, "submit_errors": 0}
+        state["collected"] = False
         self._write_spec(task_id, state)
         self._submit(task_id, state)
 
@@ -473,6 +517,8 @@ class Bridge:
             "checkpoint_globs": entry.checkpoints,
             "poll_s": self.profile.poll_s,
             "grace_s": self.profile.grace_s,
+            "relay": self.profile.relay,
+            "linger_s": self.profile.linger_s,
             "login_guard": self.profile.login_guard,
         }
         self.host.write_json(f"{run_dir}/spec_base.json", spec)
@@ -492,6 +538,7 @@ class Bridge:
         if newest and state["resume_args"]:
             name = newest.rsplit("/", 1)[-1]
             spec["resume_checkpoint"] = f"{run_dir}/{newest}"
+            spec["resume_size"] = state["checkpoints"][newest][0]
             args = state["resume_args"].replace(
                 "{checkpoint}", f"/bridge/resume/{name}"
             )
@@ -512,16 +559,22 @@ class Bridge:
         self._save(task_id, state)
         options = [
             f"--job-name={self._job_name(task_id, state)}",
-            f"--output={attempt}/slurm.out",
-            f"--chdir={run_dir}",
             "--no-requeue",  # restarts are ours: each needs its own attempt directory
             f"--signal=B:USR1@{self.profile.grace_s + 60}",
             *self.profile.sbatch,
         ]
+        script, args = f"{run_dir}/job.sh", [run_dir, str(state["attempt"])]
+        if self.relay:
+            spec = json.loads(self.host.read(f"{run_dir}/spec.json"))
+            name = self._node_dir(task_id, state)
+            content = self.relay.job_script(name, spec, state["attempt"])
+            self.host.write(script, content.encode())
+            args = []
+            options += ["--output=/dev/null", "--chdir=/tmp"]
+        else:
+            options += [f"--output={attempt}/slurm.out", f"--chdir={run_dir}"]
         try:
-            state["job"] = self.slurm.submit(
-                options, f"{run_dir}/job.sh", [run_dir, str(state["attempt"])]
-            )
+            state["job"] = self.slurm.submit(options, script, args)
         except HostUnreachable:
             raise
         except HostError as ex:

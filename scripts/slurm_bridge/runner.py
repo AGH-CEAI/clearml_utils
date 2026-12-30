@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 # Exit codes the bridge interprets (outside of the ranges used by shells, podman and Python).
@@ -40,6 +41,7 @@ EXIT_TERMINATED = 87  # SIGTERM, i.e. scancel
 EXIT_IMAGE = 88  # the container image could not be loaded
 
 MAX_RECORD_CHARS = 16_000
+PUSH_TIMEOUT_S = 3600  # relay: without a single new byte from the bridge
 DOWNLOAD_ATTEMPTS = 5  # in a row without any progress
 
 
@@ -162,6 +164,113 @@ def open_public_blob(repository: str, digest: str, offset: int):
     return response
 
 
+def wait_for_file(need: dict, needs_file: Path, stopped) -> None:
+    """Relay mode: asks the bridge for a file and waits until all of it has arrived."""
+    part, target = Path(need["part"]), Path(need["target"])
+    write_json(needs_file, {"needs": [need]})
+    log(f"waiting for {target.name} ({need['size'] / 1e6:.0f} MB) from the bridge")
+    size, changed = -1, time.monotonic()
+    while size < need["size"]:
+        if stopped():
+            raise OSError("stopped while waiting for a file")
+        now = part.stat().st_size if part.exists() else 0
+        if now != size:
+            size, changed = now, time.monotonic()
+        elif time.monotonic() - changed > PUSH_TIMEOUT_S:
+            raise OSError(f"{target.name} did not arrive")
+        time.sleep(1)
+    needs_file.unlink()
+    if need["sha256"]:
+        checksum = hashlib.sha256()
+        with open(part, "rb") as f:
+            while chunk := f.read(1 << 20):
+                checksum.update(chunk)
+        if checksum.hexdigest() != need["sha256"]:
+            part.unlink()
+            raise ValueError(f"{target.name}: wrong checksum")
+    os.replace(part, target)
+
+
+APPENDED = ("console.jsonl", "metrics.jsonl", "slurm.out")
+EXPORTED = (
+    "console.jsonl",
+    "slurm.out",
+    "heartbeat.json",
+    "clearml/offline/*/metrics.jsonl",
+    "clearml/offline/*/task.json",
+    "clearml/offline/*/data/**/*",
+    "checkpoints/*",
+)
+
+
+def export(run_dir: Path) -> None:
+    """Relay mode, called by the bridge through srun: writes to stdout what it does not have yet.
+
+    Output: a JSON line describing the files, their content, and a JSON line with a checksum. exit.json comes last, so
+    the bridge sees a finished attempt only together with all of its data.
+    """
+    request = json.load(sys.stdin)
+    attempt_dir = run_dir / f"attempt_{request['attempt']}"
+    needs_file, exit_file = run_dir / "needs.json", attempt_dir / "exit.json"
+    finished = exit_file.exists()
+    paths = [p for g in EXPORTED for p in sorted(attempt_dir.glob(g))]
+    paths = [p for p in paths if p.is_file() and not p.name.startswith(".")]
+    paths.sort(key=lambda p: (p.parent.name == "checkpoints", p.stat().st_mtime_ns))
+    files, total, more = [], 0, False
+    for path in [*paths, *([exit_file] if finished else [])]:
+        stat, name = path.stat(), str(path.relative_to(attempt_dir))
+        size, mtime = request["have"].get(name, (0, 0))
+        append = path.name in APPENDED
+        if (size >= stat.st_size) if append else (mtime == stat.st_mtime_ns):
+            continue
+        offset = size if append else 0
+        length = stat.st_size - offset
+        if append:
+            length = min(length, request["limit"])
+            more |= offset + length < stat.st_size
+        if files and total + length > request["limit"]:
+            more = True
+            break
+        if path == exit_file and more:
+            break
+        total += length
+        files.append(
+            {
+                "path": name,
+                "append": append,
+                "offset": offset,
+                "length": length,
+                "mtime": stat.st_mtime_ns,
+            }
+        )
+    needs = []
+    if needs_file.exists():
+        needs = json.loads(needs_file.read_text())["needs"]
+        for need in needs:
+            part = Path(need["part"])
+            need["have"] = part.stat().st_size if part.exists() else 0
+    header = {
+        "files": files,
+        "more": more,
+        "finished": finished and not more,
+        "needs": [n for n in needs if n["have"] < n["size"]],
+    }
+    out, crc = sys.stdout.buffer, 0
+    out.write(json.dumps(header).encode() + b"\n")
+    for file in files:
+        with open(attempt_dir / file["path"], "rb") as f:
+            f.seek(file["offset"])
+            left = file["length"]
+            while left:
+                chunk = f.read(min(left, 1 << 20))
+                if not chunk:
+                    sys.exit(f"{file['path']} was truncated")
+                crc = zlib.crc32(chunk, crc)
+                out.write(chunk)
+                left -= len(chunk)
+    out.write(json.dumps({"crc": crc}).encode() + b"\n")
+
+
 def fetch_blob(blob: dict, cache: Path, shared: Path) -> None:
     """Puts one image layer into the node's cache: from the shared disk or from a public registry."""
     digest, size, target = blob["digest"], blob["size"], cache / blob["digest"]
@@ -230,6 +339,8 @@ def sessions_match(listing: str, user: str, seat: str) -> bool:
 class Runner:
     def __init__(self, run_dir: Path, attempt: int) -> None:
         self.spec = json.loads((run_dir / "spec.json").read_text())
+        self.run_dir = run_dir
+        self.relay = self.spec.get("relay", False)
         self.dir = run_dir / f"attempt_{attempt}"
         self.dir.mkdir(exist_ok=True)
         self.attempt = attempt
@@ -261,8 +372,11 @@ class Runner:
         try:
             self.heartbeat("loading_image")
             if not self.load_image():
-                code = EXIT_IMAGE
-                self.stop_reason = "image"
+                code = self.stop_code or EXIT_IMAGE
+                self.stop_reason = self.stop_reason or "image"
+            elif not self.load_checkpoint():
+                code = self.stop_code or EXIT_IMAGE
+                self.stop_reason = self.stop_reason or "checkpoint"
             elif self.stop_code:
                 code = self.stop_code
             else:
@@ -283,7 +397,20 @@ class Runner:
                 },
             )
             log(f"exit code {code} {reason}, container exit code {container_rc}")
+        if self.relay:
+            self.wait_until_collected()
         return code
+
+    def wait_until_collected(self) -> None:
+        """The data is only on this node: stay until the bridge has copied it, but not forever."""
+        collected = self.run_dir / "collected"
+        end = time.monotonic() + self.spec.get("linger_s", 900)
+        while time.monotonic() < end:
+            if collected.exists():
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                return
+            time.sleep(1)
+        log("nobody collected the data, leaving it on the node")
 
     def final_sizes(self) -> dict[str, int]:
         """Lets the bridge detect that the shared disk does not show it all of the data yet."""
@@ -311,6 +438,13 @@ class Runner:
             },
         )
 
+    def receive(self, source: str, target: Path, size: int, sha256: str = "") -> None:
+        if target.exists():
+            return
+        need = {"source": source, "target": str(target), "part": f"{target}.part"}
+        need |= {"size": size, "sha256": sha256}
+        wait_for_file(need, self.run_dir / "needs.json", lambda: self.stop_code)
+
     def load_image(self) -> bool:
         """Builds an OCI layout from the node's cache, the shared disk and public registries, and loads it."""
         image = self.spec["image"]
@@ -326,7 +460,15 @@ class Runner:
             start = time.monotonic()
             try:
                 for blob in image["blobs"]:
-                    fetch_blob(blob, blobs, Path(image["shared"]))
+                    if self.relay and not blob["public"]:
+                        self.receive(
+                            f"{image['shared']}/{blob['digest']}",
+                            blobs / blob["digest"],
+                            blob["size"],
+                            blob["digest"],
+                        )
+                    else:
+                        fetch_blob(blob, blobs, Path(image["shared"]))
             except (OSError, ValueError) as ex:
                 log(f"cannot fetch the image: {ex}")
                 return False
@@ -360,6 +502,19 @@ class Runner:
                 if not blob.get("public"):
                     (blobs / blob["digest"]).unlink(missing_ok=True)
         return subprocess.run(exists, check=False).returncode == 0
+
+    def load_checkpoint(self) -> bool:
+        """Relay mode: the checkpoint to resume is on the head."""
+        resume = self.spec.get("resume_checkpoint")
+        if self.relay and resume:
+            target = self.run_dir / Path(resume).name
+            try:
+                self.receive(resume, target, self.spec["resume_size"])
+            except OSError as ex:
+                log(str(ex))
+                return False
+            self.spec["resume_checkpoint"] = str(target)
+        return True
 
     def container_command(self) -> list[str]:
         c = self.spec["container"]
@@ -462,4 +617,7 @@ class Runner:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--export":
+        export(Path(sys.argv[2]))
+        sys.exit()
     sys.exit(Runner(Path(sys.argv[1]), int(sys.argv[2])).main())

@@ -124,7 +124,7 @@ class Env:
         self.tick_until(lambda: text in self.backend.console(task_id))
 
 
-@pytest.fixture(params=BACKENDS)
+@pytest.fixture(params=[f"{b}-{m}" for b in BACKENDS for m in ("shared", "relay")])
 def env(request, tmp_path, monkeypatch):
     stubs = Path(__file__).parent / "stubs"
     monkeypatch.setenv("PATH", f"{stubs}:{os.environ['PATH']}")
@@ -138,11 +138,15 @@ def env(request, tmp_path, monkeypatch):
         lambda *_: {"name": "x", "manifest": "0" * 64, "blobs": [], "shared": ""},
     )
     monkeypatch.setattr(bridge_module, "NO_EXIT_GRACE_S", 1)
-    if request.param == "real":
+    server, mode = request.param.split("-")
+    if server == "real":
         from real_server import RealBackend
 
-        return Env(tmp_path, RealBackend())
-    return Env(tmp_path, Backend())
+        env = Env(tmp_path, RealBackend())
+    else:
+        env = Env(tmp_path, Backend())
+    env.profile.relay = mode == "relay"
+    return env
 
 
 def test_task_from_queue_to_completed(env):

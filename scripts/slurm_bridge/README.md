@@ -52,6 +52,19 @@ Without `resume_args` a restarted task begins from scratch. If the training scri
 e.g. `resume_args: "resume={checkpoint}"`: the newest uploaded checkpoint is mounted into the container. The script gets
 SIGTERM before it is stopped and has `grace_s` seconds to save a checkpoint.
 
+## Nodes without the shared disk
+
+With `relay: true` the buffer only has to be visible on the head. A run writes to the node's local disk and every tick
+copies the new bytes to the buffer through `srun` inside the running job; private image layers and checkpoints to resume
+travel the other way, in resumable pieces of at most `push_budget_s` seconds per tick. It needs no key, port or service on
+the nodes. The differences from a real shared disk:
+
+- a finished job keeps its node until the next tick collects the data, at most `linger_s`; later (or after `scancel` or a
+  time limit) a small job on the same node collects it, for up to `collect_grace_s`;
+- if a computer is switched off, the data written since the last tick stays on its disk, and the task restarts from the last
+  checkpoint that was copied;
+- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, 12 minutes for 2 GB).
+
 ## Images
 
 The nodes cannot reach our registry. Private layers are copied once to the shared disk; layers that also exist in one of

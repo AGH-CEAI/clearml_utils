@@ -4,6 +4,9 @@ credentials: off_head
 host: coruscant
 queue: slurm_8gb
 buffer: /research/users/macale/slurm_bridge
+# The nodes do not mount /research. Set to false when they do.
+relay: true
+collect_options: [--partition=classroom]
 
 # Raise to 12 and drop --nodelist after the conformance test.
 max_jobs: 1
