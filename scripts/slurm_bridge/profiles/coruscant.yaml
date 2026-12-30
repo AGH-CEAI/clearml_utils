@@ -1,0 +1,45 @@
+# Classroom cluster: 12 nodes, one RTX 4060 (8 GB) each.
+name: coruscant
+credentials: off_head
+host: coruscant
+queue: slurm_8gb
+buffer: /research/users/macale/slurm_bridge
+
+# Raise to 12 and drop --nodelist after the conformance test.
+max_jobs: 1
+sbatch:
+  - --partition=classroom
+  - --nodelist=cody
+  - --gres=gpu:rtx4060:1
+  - --cpus-per-task=12
+  - --mem=28G
+  - --time=2-00:00:00
+
+# Expanded on the node.
+storage_root: $SLURM_CACHE/containers
+container_args:
+  # SELinux blocks the GPU (container_use_devices is off on the nodes).
+  - --security-opt=label=disable
+  - --device=nvidia.com/gpu=all
+  - --shm-size=8g
+
+# Names used in ClearML tasks -> address reachable from the machine running the bridge.
+registries:
+  geonosis:5000: http://192.168.0.100:5000
+# The nodes download layers found in these public repositories from the internet.
+public_repos:
+  - ghcr.io/agh-ceai/aegis_gym
+
+# Classroom users have priority: stop as soon as one logs in on the screen.
+login_guard:
+  enabled: true
+  user: student
+  seat: seat0
+  interval_s: 15
+
+entrypoints:
+  - match: scripts/clearml_entry.py  # vffe_rl
+    command: python3 scripts/{vffe/script} {vffe/overrides} clearml=true
+    workdir: /opt/vffe_rl
+    outputs: /opt/vffe_rl/outputs
+    checkpoints: ["**/model_*.pt"]

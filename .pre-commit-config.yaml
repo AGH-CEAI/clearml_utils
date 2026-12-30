@@ -30,6 +30,7 @@ repos:
     -   id: no-commit-to-branch
         args: ["-b", "devel", "-b", "master"]
     -   id: name-tests-test
+        exclude: ^tests/(fake|real)_server\.py$
         args: ["--pytest-test-first"]
     -   id: pretty-format-json
         args: ["--autofix", "--no-sort-keys", "--indent", "2"]

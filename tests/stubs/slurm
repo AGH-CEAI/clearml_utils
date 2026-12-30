@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026, AGH Center of Excellence in Artificial Intelligence
+# All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""A one-node SLURM: sbatch, squeue, sacct and scancel are links to this file. Jobs are files in $STUB_DIR/jobs."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+JOBS = Path(os.environ["STUB_DIR"]) / "jobs"
+JOBS.mkdir(exist_ok=True)
+
+
+def load():
+    jobs = [json.loads(p.read_text()) for p in JOBS.glob("*.json")]
+    for job in jobs:
+        # A job is over when its wrapper wrote the exit code; "forced" is set by scancel and by the tests.
+        done = JOBS / f"{job['id']}.rc"
+        job["state"] = "RUNNING"
+        if done.exists():
+            job["state"] = "COMPLETED" if done.read_text().strip() == "0" else "FAILED"
+        forced = JOBS / f"{job['id']}.forced"
+        if forced.exists() and (done.exists() or forced.read_text() == "NODE_FAIL"):
+            job["state"] = forced.read_text()
+    return jobs
+
+
+def option(name):
+    return next((a.split("=", 1)[1] for a in sys.argv if a.startswith(name + "=")), "")
+
+
+command = Path(sys.argv[0]).name
+if command == "sbatch":
+    if os.environ.get("STUB_SBATCH_ERROR"):
+        sys.exit("sbatch: error: invalid option")
+    options = [a for a in sys.argv[1:] if a.startswith("--")]
+    script, *args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    job_id = str(100 + len(list(JOBS.glob("*.json"))))
+    wrapper = 'sh "$@"; echo $? > "$RC.tmp"; mv "$RC.tmp" "$RC"'
+    proc = subprocess.Popen(
+        ["sh", "-c", wrapper, "sh", script, *args],
+        env={**os.environ, "RC": str(JOBS / f"{job_id}.rc")},
+        stdout=open(option("--output"), "w"),  # noqa: SIM115
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    job = {"id": job_id, "name": option("--job-name"), "pid": proc.pid}
+    (JOBS / f"{job_id}.json").write_text(json.dumps(job | {"options": options}))
+    if os.environ.get(
+        "STUB_SBATCH_CRASH"
+    ):  # submitted, but the caller never learns the ID
+        os.kill(os.getppid(), signal.SIGKILL)
+    print(job_id)
+elif command == "squeue":
+    name = option("--name")
+    for job in load():
+        if not name or job["name"] == name:
+            line = f"{job['id']}|{job['state']}|stubnode|None"
+            print(job["id"] if option("--format") == "%i" else line)
+elif command == "scancel":
+    job = json.loads((JOBS / f"{sys.argv[1]}.json").read_text())
+    if not (JOBS / f"{job['id']}.rc").exists():
+        (JOBS / f"{job['id']}.forced").write_text("CANCELLED")
+        children = subprocess.run(
+            ["pgrep", "-P", str(job["pid"])],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for pid in children.stdout.split():
+            os.kill(int(pid), signal.SIGTERM)

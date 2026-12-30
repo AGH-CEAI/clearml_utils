@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# "podman run" executes the command given after the image name on the host; "podman kill" signals it.
+while [[ "$1" == --* ]]; do shift; done
+case "$1" in
+  image) exit "${STUB_NO_IMAGE:-0}" ;;
+  pull) exit 1 ;;
+  kill) kill -s "$3" "$(cat "$STUB_DIR/$4.pid")" ;;
+  run)
+    while [[ "$1" != localhost/bridge:* ]]; do
+      [[ "$1" == --name ]] && name="$2"
+      [[ "$1" == *:/outputs ]] && export OUT="${1%:/outputs}"
+      [[ "$1" == *:/bridge/clearml ]] && export CLEARML_DIR="${1%:/bridge/clearml}"
+      [[ "$1" == *:/bridge/resume/* ]] && export RESUME="${1%%:*}"
+      shift
+    done
+    shift
+    echo $$ > "$STUB_DIR/$name.pid"
+    exec "$@"
+    ;;
+esac

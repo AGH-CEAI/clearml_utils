@@ -92,6 +92,14 @@ uv run --script ./clearml_summarizer.py -h
 ```
 
 ---
+## [`clearml_slurm_bridge.py`](./clearml_slurm_bridge.py)
+Run tasks from a ClearML queue on a SLURM cluster whose nodes cannot reach the ClearML server. See [its documentation](./slurm_bridge/README.md).
+
+```bash
+./clearml_slurm_bridge.py --profile coruscant tick
+```
+
+---
 
 ## Dataset manipulation
 
