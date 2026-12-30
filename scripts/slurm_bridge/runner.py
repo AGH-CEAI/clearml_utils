@@ -191,6 +191,47 @@ def wait_for_file(need: dict, needs_file: Path, stopped) -> None:
     os.replace(part, target)
 
 
+# Loaded by every Python in the container. Offline, OutputModel.update_weights() of the ClearML SDK fails with
+# "'DummyModel' object has no attribute 'locked'", which would fail a training script at its very last step.
+SITECUSTOMIZE = """
+import importlib.abc, importlib.util, sys
+
+class Patch(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != "clearml.model":
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(name)
+        execute = spec.loader.exec_module
+        def exec_module(module):
+            execute(module)
+            try:
+                fix(module.OutputModel)
+            except AttributeError:
+                pass  # another version of the SDK
+        spec.loader.exec_module = exec_module
+        return spec
+
+def fix(cls):
+    original = cls.published.fget
+    def published(self):
+        try:
+            return original(self)
+        except AttributeError:
+            return False
+    cls.published = property(published)
+
+sys.meta_path.insert(0, Patch())
+"""
+# Keeps a PYTHONPATH set in the image.
+WITH_PATCH = [
+    "sh",
+    "-c",
+    'exec env PYTHONPATH="/bridge/python${PYTHONPATH:+:$PYTHONPATH}" "$@"',
+    "sh",
+]
+
+
 APPENDED = ("console.jsonl", "metrics.jsonl", "slurm.out")
 EXPORTED = (
     "console.jsonl",
@@ -526,7 +567,11 @@ class Runner:
             "PYTHONUNBUFFERED": "1",
             **self.spec.get("env", {}),
         }
+        python_dir = self.dir / "python"
+        python_dir.mkdir(exist_ok=True)
+        (python_dir / "sitecustomize.py").write_text(SITECUSTOMIZE)
         mounts = [f"{clearml_dir}:/bridge/clearml", f"{self.outputs}:{c['outputs']}"]
+        mounts.append(f"{python_dir}:/bridge/python:ro")
         resume = self.spec.get("resume_checkpoint")
         if resume:
             mounts.append(f"{resume}:/bridge/resume/{Path(resume).name}:ro")
@@ -539,7 +584,7 @@ class Runner:
             cmd += ["-e", f"{key}={value}"]
         if c.get("workdir"):
             cmd += ["-w", c["workdir"]]
-        return [*cmd, self.image, *self.spec["command"]]
+        return [*cmd, self.image, *WITH_PATCH, *self.spec["command"]]
 
     def train(self) -> int:
         cmd = self.container_command()
