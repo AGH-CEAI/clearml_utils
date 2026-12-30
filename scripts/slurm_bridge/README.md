@@ -30,6 +30,26 @@ One `tick`:
    classroom user logged in → the job is submitted again;
 3. takes new tasks from the queue, up to `max_jobs`.
 
+### Running it periodically
+
+A user timer on our machine is enough (`~/.config/systemd/user/`, then `systemctl --user enable --now slurm-bridge.timer`;
+without a login session it also needs `loginctl enable-linger`):
+
+```ini
+# slurm-bridge.service
+[Service]
+Type=oneshot
+ExecStart=%h/ceai/clearml_utils/scripts/clearml_slurm_bridge.py --profile coruscant tick
+SuccessExitStatus=75
+
+# slurm-bridge.timer
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+[Install]
+WantedBy=timers.target
+```
+
 ### Credentials
 
 | `credentials:` | `off_head` | `on_head` |
@@ -63,7 +83,7 @@ the nodes. The differences from a real shared disk:
   time limit) a small job on the same node collects it, for up to `collect_grace_s`;
 - if a computer is switched off, the data written since the last tick stays on its disk, and the task restarts from the last
   checkpoint that was copied;
-- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, 12 minutes for 2 GB).
+- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, measured: 18 minutes for 2.2 GB, with the node reserved).
 
 ## Images
 
