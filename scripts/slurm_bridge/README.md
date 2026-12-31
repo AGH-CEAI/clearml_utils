@@ -93,6 +93,9 @@ head, public ones from the internet) and the other waiting nodes copy it from th
 that already have a layer share it as well: through the job running there, or through a job `clearml-share` (1 CPU, no GPU,
 at most 30 minutes) if there is none. The tick decides who copies from whom and keeps the list in `<buffer>/lan.json`.
 
+Measured on coruscant with a 7.1 GB image (2.2 GB private): 16 minutes until three empty nodes had all layers, at the same
+moment; 77 seconds for an empty node when an idle one had them. `podman pull` takes 2 more minutes.
+
 - The transfer is plain HTTP inside the nodes' network, on a random port that is open only while somebody needs it (plus
   10 minutes). The address contains a random token, but **nothing is encrypted**: whoever can watch the network can read
   the image. Leave `lan_interface` empty if that is a problem.
