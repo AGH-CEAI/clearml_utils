@@ -15,13 +15,17 @@ It never talks to ClearML and never sees credentials. Everything it produces lan
     heartbeat.json, exit.json                 state of the runner
 
 Usage: python3 runner.py RUN_DIR ATTEMPT
+
+In relay mode the bridge also starts it through srun with --export, --append and --share (see the end of the file).
 """
 
 import fcntl
 import hashlib
 import http.client
+import http.server
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -43,6 +47,12 @@ EXIT_IMAGE = 88  # the container image could not be loaded
 MAX_RECORD_CHARS = 16_000
 PUSH_TIMEOUT_S = 3600  # relay: without a single new byte from the bridge
 DOWNLOAD_ATTEMPTS = 5  # in a row without any progress
+PLAN_WAIT_S = (
+    180  # before a public layer is downloaded without asking the bridge who else has it
+)
+PEER_TIMEOUT_S = 180  # without any answer from the other nodes
+SHARE_TTL_S = 600  # the port is closed when the bridge stops asking for it
+SHARE_IDLE_S = 300  # the same for a job that only shares layers
 
 
 def log(message: str) -> None:
@@ -195,6 +205,277 @@ def wait_for_file(need: dict, needs_file: Path, stopped) -> None:
     os.replace(part, target)
 
 
+def append_file(part: Path, have: int) -> None:
+    """Relay mode, called by the bridge through srun: continues ``part`` with stdin."""
+    with open(part, "ab") as f:
+        end = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    sys.exit(f"{part.name} is being downloaded")
+                time.sleep(0.2)
+        if os.fstat(f.fileno()).st_size != have:
+            sys.exit(f"{part.name} has changed")
+        while chunk := sys.stdin.buffer.read1(1 << 20):
+            f.write(chunk)
+            f.flush()
+
+
+def lan_address(interface: str) -> str:
+    out = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show", "dev", interface],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    found = re.search(r"inet ([0-9.]+)", out)
+    return found[1] if found else ""
+
+
+def describe_node(run_dir: Path) -> dict:
+    """What the bridge has to know to let the nodes copy image layers from each other."""
+    try:
+        interface = json.loads((run_dir / "spec.json").read_text())["lan_interface"]
+        address = lan_address(interface) if interface else ""
+    except (OSError, KeyError):
+        address = ""
+    if not address:
+        return {}
+    try:
+        speed = int(Path(f"/sys/class/net/{interface}/speed").read_text())
+    except (OSError, ValueError):
+        speed = 0
+    blobs = layer_cache().glob("*")
+    return {
+        "ip": address,
+        "speed": speed,
+        "failed": (run_dir / "lan_failed").exists(),
+        "blobs": [p.name for p in blobs if re.fullmatch("[0-9a-f]{64}", p.name)],
+    }
+
+
+def layer_cache() -> Path:
+    return Path(os.environ.get("SLURM_CACHE") or "/tmp") / "bridge/blobs/sha256"
+
+
+class LayerServer:
+    """Gives image layers to other nodes: GET /<token>/<digest>/<offset>.
+
+    A layer that is still arriving can be read too, so many nodes receive it at the same time. There is no encryption;
+    the random token only keeps out those who were not told the address. The receiver verifies the SHA-256.
+    """
+
+    def __init__(self, address: str, port: int, token: str, blobs: Path) -> None:
+        self.last_used = time.monotonic()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 60
+
+            def do_GET(self) -> None:
+                match = re.fullmatch(r"/(\w+)/([0-9a-f]{64})/(\d+)", self.path)
+                if not match or match[1] != token:
+                    self.send_error(404)
+                    return
+                complete = blobs / match[2]
+                try:
+                    source = open(complete, "rb")  # noqa: SIM115
+                except OSError:
+                    try:
+                        source = open(f"{complete}.part", "rb")  # noqa: SIM115
+                    except OSError:
+                        self.send_error(404)
+                        return
+                self.send_response(200)
+                self.end_headers()
+                with source:
+                    source.seek(int(match[3]))
+                    quiet = 0
+                    while quiet < 25:  # 5 s without new data: the other side asks again
+                        if chunk := source.read(1 << 20):
+                            outer.last_used, quiet = time.monotonic(), 0
+                            self.wfile.write(chunk)
+                        elif complete.exists():
+                            # The last bytes may have come between the two checks.
+                            self.wfile.write(source.read())
+                            return
+                        else:
+                            quiet += 1
+                            time.sleep(0.2)
+
+            def log_message(self, *_) -> None:
+                pass
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except OSError:
+                    pass  # the other node went away
+
+        self._server = http.server.ThreadingHTTPServer((address, port), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class LayerFetcher:
+    """Relay mode: collects image layers from the bridge, from public registries and from other nodes.
+
+    The bridge answers needs.json with lan.json: {"share": {"port", "token"} or null, "peers": {digest: [url, ...]}}.
+    A layer without peers comes from its origin: the bridge sends it, or this node downloads it from the internet.
+    """
+
+    def __init__(self, run_dir: Path, cache: Path, lan: bool, stopped) -> None:
+        self._run_dir, self._cache, self._stopped = run_dir, cache, stopped
+        self._plan_file = run_dir / "lan.json"
+        self._lan = lan
+        self._start = time.monotonic()
+        self._error: Exception | None = None
+
+    def fetch(self, blobs: list[dict], shared: str) -> None:
+        missing = [b for b in blobs if not (self._cache / b["digest"]).exists()]
+        if not missing:
+            return
+        needs = []
+        for blob in missing:
+            target = self._cache / blob["digest"]
+            Path(f"{target}.part").touch()
+            need = {"target": str(target), "part": f"{target}.part"}
+            need["source"] = "" if blob["public"] else f"{shared}/{blob['digest']}"
+            needs.append(need | {"size": blob["size"], "sha256": blob["digest"]})
+        write_json(self._run_dir / "needs.json", {"needs": needs})
+        log(
+            f"waiting for {len(missing)} layers, {sum(b['size'] for b in missing) / 1e6:.0f} MB"
+        )
+        threads = [
+            threading.Thread(target=self._guarded, args=(b,), daemon=True)
+            for b in missing
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        (self._run_dir / "needs.json").unlink()
+        if self._error:
+            raise self._error
+
+    def _guarded(self, blob: dict) -> None:
+        try:
+            self._fetch(blob)
+        except Exception as ex:  # noqa: BLE001  (raised again by fetch)
+            self._error = self._error or ex
+
+    def _check(self) -> None:
+        if self._stopped() or self._error:
+            raise Stopped("fetching image layers")
+
+    def _peers(self, digest: str) -> list[str] | None:
+        """None: the bridge has not answered yet."""
+        if not self._lan or (self._run_dir / "lan_failed").exists():
+            return []
+        try:
+            return json.loads(self._plan_file.read_text())["peers"].get(digest, [])
+        except OSError:
+            return None
+
+    def _fetch(self, blob: dict) -> None:
+        digest, size = blob["digest"], blob["size"]
+        target = self._cache / digest
+        part = Path(f"{target}.part")
+        start, changed, answered = (time.monotonic(),) * 3
+        known, failures, sources = -1, 0, set()
+        while (have := part.stat().st_size) < size:
+            self._check()
+            now = time.monotonic()
+            if have != known:
+                known, changed = have, now
+            elif now - changed > PUSH_TIMEOUT_S:
+                raise OSError(f"layer {digest} did not arrive")
+            peers = self._peers(digest)
+            if peers:
+                if self._from_peers(peers, blob, part):
+                    answered = time.monotonic()
+                    sources.add("another node")
+                elif time.monotonic() - answered > PEER_TIMEOUT_S:
+                    log(f"layer {digest[:12]}: no answer from {len(peers)} nodes")
+                    (self._run_dir / "lan_failed").touch()
+            else:
+                answered = now
+                asked = peers is not None or now - self._start > PLAN_WAIT_S
+                if blob["public"] and asked:
+                    sources.add(blob["public"])
+                    try:
+                        with open_public_blob(blob["public"], digest, have) as source:
+                            self._copy(source, blob, part, have, peers)
+                    except (OSError, http.client.HTTPException) as ex:
+                        log(f"layer {digest[:12]}: {ex}")
+                    if part.stat().st_size < size:
+                        # Registries close long downloads, sometimes without an error: continue from the same place.
+                        failures = failures + 1 if part.stat().st_size == have else 0
+                        if failures >= DOWNLOAD_ATTEMPTS:
+                            raise ValueError(f"layer {digest}: download failed")
+                        time.sleep(2**failures)
+                        continue
+                elif have:
+                    sources.add("the bridge")
+            time.sleep(1 if part.stat().st_size < size else 0)
+        checksum = hashlib.sha256()
+        with open(part, "rb") as f:
+            while chunk := f.read(1 << 20):
+                checksum.update(chunk)
+        if checksum.hexdigest() != digest:
+            part.unlink()
+            raise ValueError(f"layer {digest}: wrong checksum")
+        os.replace(part, target)
+        seconds = max(time.monotonic() - start, 0.001)
+        origin = ", ".join(sorted(sources)) or "the bridge"
+        log(
+            f"layer {digest[:12]} from {origin}: {size / 1e6:.0f} MB, {size / 1e6 / seconds:.1f} MB/s"
+        )
+
+    def _from_peers(self, peers: list[str], blob: dict, part: Path) -> bool:
+        """Returns False if no node answered."""
+        for url in peers:
+            address, token = url.removeprefix("http://").split("/")
+            # http.client ignores proxies set in the environment.
+            connection = http.client.HTTPConnection(address, timeout=15)
+            try:
+                offset = part.stat().st_size
+                connection.request("GET", f"/{token}/{blob['digest']}/{offset}")
+                response = connection.getresponse()
+                if response.status == 200:
+                    self._copy(response, blob, part, offset, peers)
+                    return True
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                connection.close()
+        return False
+
+    def _copy(self, source, blob: dict, part: Path, done: int, peers) -> None:
+        """Until the end of ``source`` or a different plan. The lock keeps append_file away."""
+        size = blob["size"]
+        with open(part, "ab", buffering=0) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            if os.fstat(f.fileno()).st_size != done:
+                return
+            checked = time.monotonic()
+            while done < size and (chunk := source.read1(1 << 20)):
+                f.write(chunk[: size - done])
+                done += len(chunk)
+                self._check()
+                if time.monotonic() - checked > 1:
+                    checked = time.monotonic()
+                    if self._peers(blob["digest"]) != peers:
+                        return
+
+
 # Loaded by every Python in the container. Offline, OutputModel.update_weights() of the ClearML SDK fails with
 # "'DummyModel' object has no attribute 'locked'", which would fail a training script at its very last step.
 SITECUSTOMIZE = """
@@ -291,6 +572,7 @@ def export(run_dir: Path) -> None:
     needs = []
     if needs_file.exists():
         needs = json.loads(needs_file.read_text())["needs"]
+        needs = [n for n in needs if not Path(n["target"]).exists()]
         for need in needs:
             part = Path(need["part"])
             need["have"] = part.stat().st_size if part.exists() else 0
@@ -298,7 +580,8 @@ def export(run_dir: Path) -> None:
         "files": files,
         "more": more,
         "finished": finished and not more,
-        "needs": [n for n in needs if n["have"] < n["size"]],
+        "needs": needs,
+        "node": describe_node(run_dir),
     }
     out, crc = sys.stdout.buffer, 0
     out.write(json.dumps(header).encode() + b"\n")
@@ -388,6 +671,7 @@ class Runner:
         self.spec = json.loads((run_dir / "spec.json").read_text())
         self.run_dir = run_dir
         self.relay = self.spec.get("relay", False)
+        self.lan = self.spec.get("lan_interface", "") if self.relay else ""
         self.dir = run_dir / f"attempt_{attempt}"
         self.dir.mkdir(exist_ok=True)
         self.attempt = attempt
@@ -416,6 +700,8 @@ class Runner:
         )
         # From the very beginning: loading an image can take many minutes.
         threading.Thread(target=self.watch_logins, daemon=True).start()
+        if self.lan:
+            threading.Thread(target=self.share_layers, daemon=True).start()
         container_rc = None
         code = 1
         try:
@@ -479,6 +765,32 @@ class Runner:
                 self.request_stop(EXIT_LOGIN, "login")
             time.sleep(guard.get("interval_s", 15))
 
+    def share_layers(self) -> None:
+        """Opens a port for other nodes only while the bridge asks for it."""
+        plan, server, current = self.run_dir / "lan.json", None, None
+        while True:
+            try:
+                fresh = time.time() - plan.stat().st_mtime < SHARE_TTL_S
+                wanted = json.loads(plan.read_text())["share"] if fresh else None
+            except OSError:
+                wanted = None
+            if wanted != current:
+                if server:
+                    server.close()
+                server, current = None, wanted
+                if wanted:
+                    try:
+                        server = LayerServer(
+                            lan_address(self.lan),
+                            wanted["port"],
+                            wanted["token"],
+                            layer_cache(),
+                        )
+                    except OSError as ex:
+                        log(f"cannot share image layers: {ex}")
+                log(f"sharing image layers: {'on' if server else 'off'}")
+            time.sleep(1)
+
     def request_stop(self, code: int, reason: str) -> None:
         if not self.stop_code:
             self.stop_code, self.stop_reason = code, reason
@@ -515,15 +827,12 @@ class Runner:
                 return True
             start = time.monotonic()
             try:
-                for blob in image["blobs"]:
-                    if self.relay and not blob["public"]:
-                        self.receive(
-                            f"{image['shared']}/{blob['digest']}",
-                            blobs / blob["digest"],
-                            blob["size"],
-                            blob["digest"],
-                        )
-                    else:
+                if self.relay:
+                    LayerFetcher(
+                        self.run_dir, blobs, bool(self.lan), lambda: self.stop_code
+                    ).fetch(image["blobs"], image["shared"])
+                else:
+                    for blob in image["blobs"]:
                         fetch_blob(
                             blob,
                             blobs,
@@ -553,9 +862,10 @@ class Runner:
                 [*self.podman, "tag", pulled.stdout.split()[-1], self.image],
                 check=False,
             )
-            # Public layers are shared by later versions of the image; the others are in the image store now.
+            # Public layers are shared by later versions of the image; the others are in the image store now, but
+            # another node may need them.
             for blob in image["blobs"]:
-                if not blob.get("public"):
+                if not blob.get("public") and not self.lan:
                     (blobs / blob["digest"]).unlink(missing_ok=True)
         return subprocess.run(exists, check=False).returncode == 0
 
@@ -682,7 +992,17 @@ class Runner:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--export":
+    if sys.argv[1] == "--export":  # RUN_DIR
         export(Path(sys.argv[2]))
+        sys.exit()
+    if sys.argv[1] == "--append":  # FILE SIZE
+        append_file(Path(sys.argv[2]), int(sys.argv[3]))
+        sys.exit()
+    if sys.argv[1] == "--share":  # INTERFACE PORT TOKEN
+        share = LayerServer(
+            lan_address(sys.argv[2]), int(sys.argv[3]), sys.argv[4], layer_cache()
+        )
+        while time.monotonic() - share.last_used < SHARE_IDLE_S:
+            time.sleep(1)
         sys.exit()
     sys.exit(Runner(Path(sys.argv[1]), int(sys.argv[2])).main())

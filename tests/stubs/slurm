@@ -86,6 +86,6 @@ elif command == "srun":
         sys.exit(f"srun: error: Slurm job {job_id} has expired")
     if (JOBS.parent / "node_down").exists():
         sys.exit("srun: error: Unable to allocate resources")
-    if os.environ.get("STUB_SLOW_SEND") and any("cat >>" in a for a in args):
+    if os.environ.get("STUB_SLOW_SEND") and any("--append" in a for a in args):
         time.sleep(60)
     os.execvp(args[0], args)

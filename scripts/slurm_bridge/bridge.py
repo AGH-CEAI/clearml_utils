@@ -160,6 +160,9 @@ class Bridge:
                 self.relay.new_tick()
             active = self._follow_runs()
             self._claim_tasks(active)
+            if self.relay:
+                self.lock.check()
+                self.relay.distribute()
         return True
 
     # Runs in progress
@@ -271,7 +274,7 @@ class Bridge:
                 self._node_dir(task_id, state),
                 state["attempt"],
                 mirror,
-                **(where or {"job": job.id}),
+                **(where or {"job": job.id, "node": job.node}),
             )
         except HostUnreachable:
             raise
@@ -523,6 +526,7 @@ class Bridge:
             "grace_s": self.profile.grace_s,
             "relay": self.profile.relay,
             "linger_s": self.profile.linger_s,
+            "lan_interface": self.profile.lan_interface,
             "login_guard": self.profile.login_guard,
         }
         self.host.write_json(f"{run_dir}/spec_base.json", spec)

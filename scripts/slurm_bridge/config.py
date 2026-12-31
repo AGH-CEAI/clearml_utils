@@ -58,6 +58,9 @@ class Profile:
     collect_options: list[str] = field(
         default_factory=list
     )  # relay: extra srun options
+    lan_interface: str = (
+        ""  # relay: nodes copy image layers from each other through this interface
+    )
     lock_ttl_s: int = 600
     container_args: list[str] = field(default_factory=list)
     storage_root: str = ""

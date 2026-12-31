@@ -7,9 +7,11 @@ buffer: /research/users/macale/slurm_bridge
 # The nodes do not mount /research. Set to false when they do.
 relay: true
 collect_options: [--partition=classroom]
+# The wired network of the classroom (/usr/local/share/slurm_users.md on the head).
+lan_interface: enp4s0
 
-# One job per node; jobs over the free nodes wait in SLURM. All nodes share one 3 MB/s link for the private layers, so
-# the first run of a new image on N nodes reserves the last of them for about N * 18 minutes before it starts.
+# One job per node; jobs over the free nodes wait in SLURM. The first run of a new image waits for its private layers,
+# about 18 minutes at 3 MB/s, whatever the number of nodes: they copy the layers from each other.
 max_jobs: 12
 sbatch:
   - --partition=classroom

@@ -83,8 +83,23 @@ the nodes. The differences from a real shared disk:
   time limit) a small job on the same node collects it, for up to `collect_grace_s`;
 - if a computer is switched off, the data written since the last tick stays on its disk, and the task restarts from the last
   checkpoint that was copied;
-- the first run of an image on a node waits for its private layers (on coruscant about 3 MB/s, shared by all nodes; measured:
-  18 minutes for 2.2 GB, with the node reserved, and the nodes are served one after another).
+- the first run of a new image waits for its private layers (on coruscant about 3 MB/s: 18 minutes for 2.2 GB, with the
+  node reserved).
+
+### Layers copied between nodes
+
+With `lan_interface: enp4s0` a layer crosses the slow links once. One node gets it from its origin (private layers from the
+head, public ones from the internet) and the other waiting nodes copy it from that node while it is still arriving. Nodes
+that already have a layer share it as well: through the job running there, or through a job `clearml-share` (1 CPU, no GPU,
+at most 30 minutes) if there is none. The tick decides who copies from whom and keeps the list in `<buffer>/lan.json`.
+
+- The transfer is plain HTTP inside the nodes' network, on a random port that is open only while somebody needs it (plus
+  10 minutes). The address contains a random token, but **nothing is encrypted**: whoever can watch the network can read
+  the image. Leave `lan_interface` empty if that is a problem.
+- Every layer is verified by the SHA-256 that came through SLURM, so another computer cannot replace it.
+- A node that gets no answer for 3 minutes (firewall, switched off computer) falls back to the origin.
+- Private layers stay in the node's cache; on coruscant it is cleaned after 14 days without use.
+- Metrics, logs and checkpoints never travel this way.
 
 ## Images
 
